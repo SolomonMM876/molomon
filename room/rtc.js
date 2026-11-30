@@ -451,7 +451,7 @@ export class WatchConnection extends EventTarget {
     // the user to choose a tab and to check its Share tab audio checkbox.
     const capture = navigator.mediaDevices.getDisplayMedia({
       video: { displaySurface: "browser", width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30, max: 30 } },
-      audio: { suppressLocalAudioPlayback: false, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+      audio: { suppressLocalAudioPlayback: true, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
       selfBrowserSurface: "exclude",
       systemAudio: "exclude",
       surfaceSwitching: "include",

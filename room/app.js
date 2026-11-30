@@ -1,8 +1,9 @@
-import { WatchConnection } from './rtc.js?v=room-layout-3';
+import { WatchConnection } from './rtc.js?v=room-mix-1';
 import { ReactionSounds } from './reaction-sounds.js';
 import { initWatchLayout } from './layout.js?v=room-layout-3';
 import { joinSharedRoom } from './shared-room.js';
 import { parseWatchLink } from './watch-link.js';
+import { SoundMix, cleanMix, mixText } from './sound-mix.js?v=room-mix-1';
 
 const $ = (id) => document.getElementById(id);
 const SESSION_PREFIX = 'sofa:room:';
@@ -28,6 +29,7 @@ const reactionTypes = {
   awake: { glyph: '👀', description: 'asked: Are you awake?', own: 'You asked: Are you awake?', caption: 'Are you awake?', soundKind: 'awake' },
   blankets: { glyph: '🛌', description: 'stole the blankets', own: 'You stole the blankets.', caption: 'Blankets stolen.', soundKind: 'blankets' },
   'awake-reply': { glyph: '✓', description: 'is awake', own: 'You replied: I’m awake.', caption: 'Reply sent.', soundKind: 'awake-reply' },
+  pause: { glyph: '⏸', description: 'asked to pause', own: 'You asked to pause.', caption: 'Pause requested.', soundKind: 'awake' },
 };
 
 let session = null;
@@ -63,6 +65,56 @@ const storage = {
 let reactionSoundsEnabled = storage.read('sofa:reaction-sounds') !== false;
 const reactionSounds = new ReactionSounds();
 reactionSounds.setEnabled(reactionSoundsEnabled);
+
+// The Movie ⟷ Voice mix is a per-device preference, kept across visits.
+const MIX_KEY = 'watchroom:sound-mix';
+const savedMix = (() => { try { return JSON.parse(localStorage.getItem(MIX_KEY)) || {}; } catch { return {}; } })();
+const soundMix = new SoundMix({ voiceElement: $('remote-camera'), movieOutputs });
+soundMix.mix = cleanMix(savedMix.mix);
+soundMix.autoBalance = savedMix.auto !== false;
+function saveMix() {
+  try { localStorage.setItem(MIX_KEY, JSON.stringify({ mix: soundMix.mix, auto: soundMix.autoBalance })); } catch { /* The mix still works for this visit. */ }
+}
+
+// Players whose volume Watchroom can set: received or own tab streams, direct
+// video files, and YouTube/Vimeo players. Other sites' players set their own.
+function movieOutputs() {
+  const screen = $('screen-video');
+  const outputs = [(volume) => { screen.volume = volume; }];
+  const video = $('watch-link-video');
+  if (video) outputs.push((volume) => { video.volume = volume; });
+  const frame = $('watch-link-frame');
+  const api = frame?.dataset.playerApi;
+  const target = api ? new URL(frame.src).origin : null;
+  if (api === 'youtube') outputs.push((volume) => frame.contentWindow?.postMessage(JSON.stringify({ event: 'command', func: 'setVolume', args: [Math.round(volume * 100)] }), target));
+  else if (api === 'vimeo') outputs.push((volume) => frame.contentWindow?.postMessage(JSON.stringify({ method: 'setVolume', value: volume }), target));
+  return outputs;
+}
+
+function playerApi(link) {
+  if (!link || link.kind !== 'page') return null;
+  const embed = new URL(link.embedUrl);
+  if (['www.youtube.com', 'youtube.com', 'www.youtube-nocookie.com', 'youtube-nocookie.com'].includes(embed.hostname) && embed.pathname.startsWith('/embed/')) return 'youtube';
+  if (embed.hostname === 'player.vimeo.com') return 'vimeo';
+  return null;
+}
+
+// With Chrome's suppressLocalAudioPlayback the shared tab goes quiet and its
+// sound plays here instead, so the mix covers your own stream too.
+function localAudioSuppressed() {
+  const track = localScreen?.getAudioTracks().find((item) => item.readyState === 'live');
+  if (!track) return false;
+  const setting = track.getSettings?.().suppressLocalAudioPlayback;
+  return setting ?? navigator.mediaDevices?.getSupportedConstraints?.().suppressLocalAudioPlayback === true;
+}
+
+function showMix() {
+  const text = mixText(soundMix.mix);
+  $('sound-mix').value = String(soundMix.mix);
+  $('sound-mix').setAttribute('aria-valuetext', text);
+  $('sound-mix-value').textContent = text;
+  $('auto-balance').checked = soundMix.autoBalance;
+}
 
 async function enableReactionAudio() {
   if (!reactionSoundsEnabled) return false;
@@ -266,6 +318,7 @@ function updateRoster(participants) {
     remoteDeviceState = { camera: false, mic: false };
     remoteScreen = null;
     $('remote-camera').srcObject = null;
+    soundMix.setVoiceStream(null);
     $('remote-camera-placeholder').hidden = false;
     renderScreen();
   }
@@ -311,16 +364,18 @@ function renderScreen() {
   $('screen-video').hidden = !stream;
   $('screen-indicator').className = stream || activeWatchLink ? 'active' : '';
   $('screen-label').textContent = activeWatchLink ? 'DIRECT LINK' : stream ? 'SCREEN SHARE ACTIVE' : 'WATCH TOGETHER';
-  $('stage-owner').textContent = stream ? mine ? 'Your shared tab · preview is muted' : `${peer?.name || 'Your partner'}’s shared tab` : '';
+  const ownSoundHere = mine && localAudioSuppressed();
+  $('stage-owner').textContent = stream ? mine ? ownSoundHere ? 'Your shared tab · its sound plays here' : 'Your shared tab · preview is muted' : `${peer?.name || 'Your partner'}’s shared tab` : '';
   $('audio-status').textContent = stream ? mine ? screenAudio ? 'Tab audio is shared' : 'No tab audio selected' : 'Movie sound plays here' : '';
   const shareButton = $('share-button');
   shareButton.querySelector('span').textContent = mine ? 'Stop sharing' : remoteScreen ? 'Your partner is sharing' : 'Share a tab';
   shareButton.disabled = !session || !!screenShareIntent || (!!remoteScreen && !mine);
-  attachMedia($('screen-video'), stream, { muted: mine, soundButton: 'enable-sound' });
-  $('screen-video').volume = Number($('movie-volume').value) / 100;
-  if (activeWatchLink?.kind === 'video') $('watch-link-video').volume = Number($('movie-volume').value) / 100;
-  $('movie-volume').disabled = mine || activeWatchLink?.kind === 'page';
-  $('movie-volume').title = activeWatchLink?.kind === 'page' ? 'Use the volume control inside the webpage’s player.' : mine ? 'Adjust your movie volume in the shared tab. This slider controls received movie audio.' : 'Movie audio volume';
+  attachMedia($('screen-video'), stream, { muted: mine && !ownSoundHere, soundButton: 'enable-sound' });
+  const movieFixed = (activeWatchLink?.kind === 'page' && !playerApi(activeWatchLink)) || (mine && !ownSoundHere);
+  $('sound-mix-note').hidden = !movieFixed;
+  $('sound-mix').title = movieFixed ? 'This movie’s own player sets its volume. The mix still sets your partner’s voice, up to 300%.' : 'Slide toward Voice to hear your partner over the movie.';
+  $('pause-request').hidden = !(remoteScreen && !mine && !activeWatchLink);
+  soundMix.apply({ force: true });
   watchLayout.refresh?.();
 }
 
@@ -342,6 +397,7 @@ function renderWatchPlayer() {
   }
   $('watch-link-hostname').textContent = link.hostname;
   $('watch-link-external').href = link.url;
+  $('stream-sync').hidden = link.kind !== 'page' || !!playerApi(link);
   if (renderedWatchUrl === link.embedUrl) return;
   clearWatchPlayer();
   const player = document.createElement(link.kind === 'video' ? 'video' : 'iframe');
@@ -350,7 +406,6 @@ function renderWatchPlayer() {
     player.controls = true;
     player.playsInline = true;
     player.preload = 'metadata';
-    player.volume = Number($('movie-volume').value) / 100;
   } else {
     player.title = `Watch page from ${link.hostname}`;
     // Some streaming players reject sandboxed ancestors. Use a standard
@@ -359,8 +414,22 @@ function renderWatchPlayer() {
     const embedHost = new URL(link.embedUrl).hostname;
     player.referrerPolicy = ['www.youtube.com', 'youtube.com', 'www.youtube-nocookie.com', 'youtube-nocookie.com'].includes(embedHost) ? 'strict-origin' : 'no-referrer';
     player.allowFullscreen = true;
+    const api = playerApi(link);
+    if (api) {
+      // The player's own message API lets the mix set YouTube and Vimeo volume.
+      player.dataset.playerApi = api;
+      player.addEventListener('load', () => {
+        soundMix.apply({ force: true });
+        setTimeout(() => soundMix.apply({ force: true }), 1500);
+      });
+    }
   }
-  player.src = link.embedUrl;
+  const source = new URL(link.embedUrl);
+  if (player.dataset.playerApi === 'youtube') {
+    source.searchParams.set('enablejsapi', '1');
+    if (/^https?:$/.test(location.protocol)) source.searchParams.set('origin', location.origin);
+  }
+  player.src = source.href;
   $('watch-link-player').append(player);
   renderedWatchUrl = link.embedUrl;
 }
@@ -406,7 +475,7 @@ function buildConnection() {
   on('local-camera', (stream) => { attachMedia($('local-camera'), stream, { muted: true }); });
   on('remote-camera', (stream) => {
     attachMedia($('remote-camera'), stream, { soundButton: 'enable-voice' });
-    $('remote-camera').volume = Number($('voice-volume').value) / 100;
+    soundMix.setVoiceStream(stream);
     const liveVideo = stream?.getVideoTracks().some((track) => track.readyState === 'live' && !track.muted);
     $('remote-camera-placeholder').hidden = !!liveVideo && remoteDeviceState.camera;
   });
@@ -568,6 +637,7 @@ async function exitRoom({ serverClosed = false, showLanding = !sharedMode, cance
   countdownTimer = null;
   $('countdown-overlay').hidden = true;
   for (const id of ['local-camera', 'remote-camera', 'screen-video']) $(id).srcObject = null;
+  soundMix.setVoiceStream(null);
   if (leaving) storage.remove(`${SESSION_PREFIX}${leaving.roomId}`);
   storage.remove('sofa:last-room');
   if (!preserveInvitation && (leaving?.role === 'host' || serverClosed)) history.replaceState(null, '', location.pathname + location.search);
@@ -639,6 +709,7 @@ function showReaction(type, own = false, sound = false) {
   const punctuation = /[.!?]$/.test(reaction.description) ? '' : '.';
   appendSystem(own ? reaction.own : `${peer?.name || 'Partner'} ${reaction.description}${punctuation}`);
   if (type === 'awake' && !own) showAwakePrompt();
+  if (type === 'pause' && !own) toast(`${peer?.name || 'Your partner'} asked to pause. Pause in the movie’s tab.`);
   if (type === 'awake-reply') $('awake-prompt')?.remove();
   if (own) enableReactionAudio().then(() => playReactionSound(reaction.soundKind, sound));
   else playReactionSound(reaction.soundKind, sound);
@@ -792,19 +863,38 @@ $('camera-button').addEventListener('click', async () => {
   else if (rtc.localCamera?.getVideoTracks().some((track) => track.readyState === 'live')) rtc.setCamera(true);
   else try { await rtc.startDevices({ camera: true, mic: deviceState.mic }); } catch { /* The media error is shown by the connection. */ }
 });
-$('movie-volume').addEventListener('input', (event) => {
-  $('screen-video').volume = Number(event.target.value) / 100;
-  const video = $('watch-link-video');
-  if (video) video.volume = Number(event.target.value) / 100;
-  $('movie-volume-value').textContent = `${event.target.value}%`;
-  if (localScreen) toast('Your preview is muted to avoid echo. Adjust your streaming player for your own movie volume.');
+showMix();
+$('sound-mix').addEventListener('input', (event) => {
+  void soundMix.resume();
+  soundMix.setMix(event.target.value);
+  showMix();
+  saveMix();
 });
-$('voice-volume').addEventListener('input', (event) => { $('remote-camera').volume = Number(event.target.value) / 100; });
+$('auto-balance').addEventListener('change', (event) => {
+  void soundMix.resume();
+  soundMix.setAutoBalance(event.target.checked);
+  saveMix();
+});
+// Browsers start Web Audio only after a click or key press on the page.
+for (const type of ['pointerdown', 'keydown']) document.addEventListener(type, () => { if (session && !soundMix.running) void soundMix.resume(); }, true);
 for (const [button, video] of [['enable-sound', 'screen-video'], ['enable-voice', 'remote-camera']]) {
   $(button).addEventListener('click', async () => {
-    try { $(video).muted = false; await $(video).play(); $(button).hidden = true; } catch { toast('Click the video or check your browser’s sound permission for Watchroom.'); }
+    try { $(video).muted = false; await $(video).play(); $(button).hidden = true; soundMix.apply({ force: true }); } catch { toast('Click the video or check your browser’s sound permission for Watchroom.'); }
   });
 }
+$('pause-request').addEventListener('click', () => {
+  enableReactionAudio();
+  if (sendMessage({ type: 'reaction', reaction: 'pause', sound: true })) showReaction('pause', true, false);
+});
+$('stream-sync').addEventListener('click', () => {
+  $('stream-open').disabled = !activeWatchLink;
+  $('stream-dialog').showModal();
+});
+$('stream-open').addEventListener('click', () => { if (activeWatchLink) window.open(activeWatchLink.url, '_blank', 'noopener,noreferrer'); });
+$('stream-share').addEventListener('click', () => {
+  $('stream-dialog').close();
+  shareScreen();
+});
 document.querySelectorAll('[data-reaction]').forEach((button) => button.addEventListener('click', () => {
   enableReactionAudio();
   const type = button.dataset.reaction;
@@ -903,6 +993,7 @@ window.addEventListener('pagehide', () => {
   if (sharedMode) void portableClient?.leave();
   rtc?.close();
   reactionSounds.close();
+  soundMix.close();
   watchLayout.deactivate();
 });
 
@@ -913,6 +1004,7 @@ window.sofaApp = {
   get cursor() { return cursor; },
   get portable() { return portableClient; },
   get sounds() { return reactionSounds; },
+  get soundMix() { return soundMix; },
   get layout() { return watchLayout; },
   get activeWatchLink() { return activeWatchLink; },
   portableMode,
